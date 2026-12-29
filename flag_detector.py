@@ -15,11 +15,21 @@ Run:   python flag_detector.py
 Keys:  q = quit   d = show/hide debug view (edges + rejected shapes)
 """
 import argparse
+import threading
 import time
 from collections import deque
 
 import cv2
 import numpy as np
+
+from gamepad import Gamepad
+from robot_sim import RobotSim
+
+try:
+    import serial  # pyserial, only needed for the ESP32
+    from serial.tools import list_ports
+except ImportError:
+    serial = None
 
 try:
     import winsound  # Windows-only beep
@@ -33,6 +43,116 @@ SAT_THRESH = 90           # HSV saturation that counts as "colourful"
 CONFIRM_FRAMES = 4        # frames in a row before we signal
 BEEP_COOLDOWN = 1.5
 WIN = "Flag Detector"
+MAX_VIEW_WIDTH = 1400     # webcam + simulator side by side
+
+
+USB_SERIAL_VIDS = {0x1A86, 0x10C4, 0x0403, 0x303A}  # CH340, CP210x, FTDI, Espressif
+
+
+class Esp32Link:
+    """Tells an ESP32 over USB where the flag is, and prints what it replies.
+
+    < / ^ / > / H / x = home left / ahead / right / arrived / not carrying.
+    L / C / R = flag left / centre / right, G = close enough to grab, 0 = no flag.
+    f / b / l / r / s = controller stick. The ESP32 replies BUZZ ON / OFF / TEST to vibrate it.
+    """
+
+    def __init__(self, port=None, gamepad=None):
+        self.ser = None
+        self.gamepad = gamepad
+        self.last_buzz = ""
+        self.last_drive, self.drive_time = "", 0.0
+        self.last_stick, self.last_stick_sent = "s", 0.0
+        self.rx = b""
+        self.last_state, self.last_sent = None, 0.0
+        if serial is None:
+            print("ESP32: pyserial is not installed, running without it")
+            return
+        port = port or next((p.device for p in list_ports.comports() if p.vid in USB_SERIAL_VIDS), None)
+        if port is None:
+            print("ESP32: not found, running without it")
+            return
+        try:
+            ser = serial.Serial(baudrate=115200, timeout=0, write_timeout=0.2)
+            ser.port, ser.dtr, ser.rts = port, False, False  # don't hold the board in reset
+            ser.open()
+            self.ser = ser
+            print(f"ESP32: connected on {port}")
+        except serial.SerialException as e:
+            print(f"ESP32: could not open {port} ({e}), running without it")
+
+    def show_replies(self):
+        if self.ser is None:
+            return
+        try:
+            self.rx += self.ser.read(4096)
+        except serial.SerialException as e:
+            print(f"ESP32: connection lost ({e})")
+            self.ser = None
+            return
+        *lines, self.rx = self.rx.split(b"\n")
+        for line in lines:
+            text = line.decode("utf-8", "replace").strip()
+            if text.startswith("BUZZ") and self.gamepad:
+                if text == "BUZZ OFF":
+                    self.gamepad.stop()
+                else:   # ON repeats every 0.3 s; the 1 s limit is a safety stop
+                    self.gamepad.vibrate(1.0 if text == "BUZZ ON" else 0.5)
+                if text != self.last_buzz:
+                    print(f"ESP32: {text}", flush=True)
+                self.last_buzz = text
+            elif text.startswith("ROBOT "):
+                self.drive_time = time.time()
+                if text[6:] != self.last_drive:
+                    self.last_drive = text[6:]
+                    print(f"ESP32: {text}", flush=True)
+            elif text.startswith(("READY", "PHONE", "BUZZ", "LED")):
+                print(f"ESP32: {text}", flush=True)
+
+    def drive(self):
+        """The ESP32's current driving command, or '' if it has gone quiet."""
+        return self.last_drive if self.ser and time.time() - self.drive_time < 1.5 else ""
+
+    def send(self, state):
+        self.show_replies()
+        now = time.time()
+        # repeat the state: the ESP32 switches off if it hears nothing for 1 s
+        if self.ser is None or (state == self.last_state and now - self.last_sent < 0.2):
+            return
+        try:
+            self.ser.write(state.encode())
+            self.last_state, self.last_sent = state, now
+        except serial.SerialException as e:
+            print(f"ESP32: connection lost ({e})")
+            self.ser = None
+
+    def send_controller(self):
+        """Pass the stick and button A on to the ESP32."""
+        if self.gamepad is None:
+            return
+        stick, test = self.gamepad.poll()
+        now = time.time()
+        if self.ser is None:
+            return
+        msg = "T" if test else ""
+        if stick != self.last_stick or (stick != "s" and now - self.last_stick_sent > 0.2):
+            msg += stick
+        if msg:
+            try:
+                self.ser.write(msg.encode())
+                self.last_stick, self.last_stick_sent = stick, now
+            except serial.SerialException as e:
+                print(f"ESP32: connection lost ({e})")
+                self.ser = None
+
+    def close(self):
+        if self.gamepad is not None:
+            self.gamepad.close()
+        if self.ser is not None:
+            self.last_state = None
+            self.send("0x")
+        if self.ser is not None:
+            self.ser.close()
 
 
 def find_flags(frame):
@@ -86,6 +206,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--camera", type=int, default=0)
     ap.add_argument("--snapshots", help="folder to save an annotated frame every second (for debugging)")
+    ap.add_argument("--port", help="ESP32 serial port, e.g. COM7 (default: find it automatically)")
     args = ap.parse_args()
 
     cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
@@ -94,6 +215,8 @@ def main():
     if not cap.isOpened():
         raise SystemExit("Could not open the camera. Is another app using it?")
 
+    esp32 = Esp32Link(args.port, Gamepad())
+    sim = None
     debug = False
     streak = 0
     last_beep = 0.0
@@ -112,6 +235,8 @@ def main():
         flags, rejected, edges = find_flags(frame)
         streak = streak + 1 if flags else 0
         detected = streak >= CONFIRM_FRAMES
+        flag_pos = None
+        esp32.send_controller()
 
         if debug or args.snapshots:
             cv2.drawContours(frame, rejected, -1, (0, 0, 255), 1)
@@ -133,6 +258,7 @@ def main():
                 px, py = trail[-1]
                 cx, cy = int(0.6 * cx + 0.4 * px), int(0.6 * cy + 0.4 * py)
             trail.append((cx, cy))
+            flag_pos = (cx, cy)
             # crosshair on the flag
             cv2.line(frame, (cx - 15, cy), (cx + 15, cy), (0, 255, 0), 2)
             cv2.line(frame, (cx, cy - 15), (cx, cy + 15), (0, 255, 0), 2)
@@ -145,7 +271,7 @@ def main():
                 print(f"[{time.strftime('%H:%M:%S')}] FLAG DETECTED -> {side}, {dist}", flush=True)
             now = time.time()
             if winsound and now - last_beep > BEEP_COOLDOWN:
-                winsound.Beep(1200, 120)
+                threading.Thread(target=winsound.Beep, args=(1200, 120), daemon=True).start()
                 last_beep = now
         else:
             cv2.putText(frame, "Searching for flag...", (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2)
@@ -163,7 +289,15 @@ def main():
         for gx in (w // 3, 2 * w // 3):
             cv2.line(frame, (gx, 0), (gx, h), (200, 200, 200), 1)
 
-        cv2.imshow(WIN, frame)
+        # simulated robot: tell the ESP32 what it sees, then do what the ESP32 says
+        sim = sim or RobotSim(w, h)
+        esp32.send(sim.sense(flag_pos))
+        sim.step(esp32.drive())
+        view = np.hstack([frame, sim.draw(esp32.drive())])
+        if view.shape[1] > MAX_VIEW_WIDTH:
+            view = cv2.resize(view, None, fx=MAX_VIEW_WIDTH / view.shape[1], fy=MAX_VIEW_WIDTH / view.shape[1],
+                              interpolation=cv2.INTER_AREA)
+        cv2.imshow(WIN, view)
         if args.snapshots and time.time() - last_snap > 0.5 and snap_i < 600:
             last_snap = time.time()
             snap_i += 1
@@ -180,6 +314,7 @@ def main():
             if not debug:
                 cv2.destroyWindow("Edges")
 
+    esp32.close()
     cap.release()
     cv2.destroyAllWindows()
 

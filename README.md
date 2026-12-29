@@ -44,6 +44,30 @@ Options:
 - `--camera N` to use another camera
 - `--snapshots DIR` to save annotated and raw frames twice a second, for debugging
 
+## ESP32 LED
+
+An ESP32 on USB can light an LED while a flag is visible. Upload
+`esp32_led/esp32_led.ino` and wire D13 -> 220/330 ohm resistor -> LED long leg,
+LED short leg -> GND. The board is found automatically, or use `--port COM7`.
+Close the Arduino Serial Monitor first, as only one program can use the port.
+
+## ESP32 robot brain and controller vibration
+
+`esp32_haptic/esp32_haptic.ino` replaces the LED sketch (the LED still works).
+Upload it as a normal "ESP32 Dev Module". The controller stays connected to the
+laptop (USB dongle or cable, Xbox/XInput mode, Windows only), and Python passes
+messages between it and the ESP32.
+
+- **Flag visible**: the controller vibrates until the flag is gone (`BUZZ ON` / `BUZZ OFF`).
+- **Auto**: a simulated robot (`robot_sim.py`), shown beside the webcam picture,
+  drives to where you hold the flag, grabs it and brings it home.
+- **Manual**: hold the left stick to take over, let go to return to auto.
+- Button A tests the vibration.
+- **Phone**: connect to `FlagRobot` with a Bluetooth LE UART app (such as Bluefruit
+  Connect on iPhone) to get `FLAG DETECTED` / `FLAG GONE` messages.
+
+There are no motors yet: the ESP32 decides each move and the simulator carries it out.
+
 ## Limits
 
 - It looks for flag-shaped, coloured rectangles, so a coloured book or poster
